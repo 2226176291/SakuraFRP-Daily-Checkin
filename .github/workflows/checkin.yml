@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 40
     env:
       TZ: Asia/Shanghai
+      PYTHONUNBUFFERED: '1'
 
     steps:
       - name: Checkout
@@ -46,7 +47,7 @@ jobs:
           NVIDIA_API_KEY=${{ secrets.NVIDIA_API_KEY }}
           NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
           NVIDIA_MODEL_VISION=${{ vars.NVIDIA_MODEL_VISION || 'nvidia/nemotron-3.5-super-vl-120b-a12b' }}
-          NVIDIA_MODEL_VISION_FALLBACK=${{ vars.NVIDIA_MODEL_VISION_FALLBACK || 'z-ai/glm-5.3-flash' }}
+          NVIDIA_MODEL_VISION_FALLBACK=${{ vars.NVIDIA_MODEL_VISION_FALLBACK || 'qwen/qwen4-35b-a3b' }}
           NVIDIA_MODEL_TEXT=${{ vars.NVIDIA_MODEL_TEXT || 'z-ai/glm-5.3-flash' }}
           SCHEDULE_TIME=12:00
           HTTP_PROXY=${{ secrets.HTTP_PROXY }}
@@ -60,9 +61,12 @@ jobs:
           FAIL_ALERT_ENABLED=false
           FAIL_ALERT_THRESHOLD=2
           CAPTCHA_EXTRA_ROUND_ENABLED=true
-          CAPTCHA_EXTRA_ROUND_ATTEMPTS=3
+          CAPTCHA_EXTRA_ROUND_ATTEMPTS=1
           AI_CALL_MAX_RETRIES=2
-          AI_CELL_WORKERS=2
+          AI_CALL_TIMEOUT_SECONDS=25
+          AI_CHAT_BUDGET_SECONDS=45
+          AI_RETRY_BACKOFF_SECONDS=1,2
+          AI_CELL_WORKERS=4
           CHECKIN_MAX_RETRIES=5
           CHECKIN_RETRY_INTERVAL_SECONDS=30
           EOF
@@ -88,7 +92,9 @@ jobs:
             export CHECKIN_CURRENT_ATTEMPT="$attempt"
             export CHECKIN_TOTAL_ATTEMPTS="$max_retries"
 
-            if python main.py --both; then
+            # 单次尝试最长 415 秒（400s 超时 + 15s 强杀宽限），与 job 的 40 分钟上限的换算：
+            # 5 次 x 415s + 4 x 30s 间隔 = 2195s ≈ 36.6 分钟，余下约 3.4 分钟留给其他步骤
+            if timeout --signal=TERM --kill-after=15s 400s python main.py --both; then
               success=1
               echo "[INFO] Check-in succeeded on attempt ${attempt}"
               break

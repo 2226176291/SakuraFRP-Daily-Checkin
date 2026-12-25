@@ -204,7 +204,7 @@ def get_notify_policy():
     - none:         从不发送
     - failure_only: 仅最终失败时发送（默认，日常成功不打扰）
     - change:       最终失败 + 本次新签到成功（跳过"今日已签到"这类无变化场景）
-    - all:          每次运行都发送（旧行为）
+    - all:          每次运行都发送通知，不做任何筛选
     """
     policy = os.getenv("EMAIL_NOTIFY_POLICY", "failure_only").strip().lower()
     if policy not in ("none", "failure_only", "change", "all"):
@@ -642,7 +642,7 @@ def wait_for_grid_images_loaded(page, logger=None, timeout_ms=8000):
     """等待九宫格图片真正加载完成，避免截到空白/过渡态画面
 
     geetest 的九宫格在弹层出现后还会异步加载图片并做淡入动画，
-    过早截图会让视觉模型只看到空白格，是此前"识别为空->刷新"死循环的根因。
+    过早截图会让视觉模型只看到空白格，进而触发「识别为空 → 刷新」的循环。
     """
     deadline = time.time() + timeout_ms / 1000.0
     last_state = None

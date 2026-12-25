@@ -2,6 +2,7 @@ import base64
 import json
 import re
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
@@ -19,25 +20,84 @@ _TARGET_PREFIX_PATTERN = re.compile(
 )
 _TARGET_QUANTIFIER_PATTERN = re.compile(r'^(一个|一只|一张|一把|一条|一台|一辆|一双|一部|一副)')
 
-# 触发切换备用模型的错误特征：429（限流）、1305（模型繁忙）、5xx（服务端抖动）等
-_BUSY_ERROR_KEYWORDS = (
-    "429", "1305", "500", "502", "503",
-    "rate limit", "too many requests", "overload", "unavailable", "繁忙", "限流",
-)
+# _chat 的重试策略按这两组常量把异常分流
+_RATE_LIMIT_STATUS = 429
+_TRANSIENT_STATUS = frozenset({500, 502, 503, 529})
+_CLIENT_ERROR_STATUS = frozenset({400, 401, 403, 404, 422})
+_MODEL_BUSY_CODE = 1305
+_RATE_LIMIT_TEXT = ("rate limit", "too many requests", "quota", "限流")
+_TRANSIENT_TEXT = ("overload", "unavailable", "busy", "繁忙", "不可用")
 
 
-def is_model_busy_error(err):
-    """判断异常是否为限流/模型繁忙类错误（这类错误重试主模型没用，换模型更快）"""
-    parts = [str(err)]
-    for attr in ("status_code", "code"):
+def _error_status_code(err):
+    """取异常的 HTTP 状态码，取不到返回 None"""
+    for attr in ("status_code", "http_status"):
         value = getattr(err, attr, None)
-        if value is not None:
-            parts.append(str(value))
+        if isinstance(value, int):
+            return value
+    value = getattr(getattr(err, "response", None), "status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def _error_code(err):
+    """取厂商私有错误码（如 NVIDIA 的 1305 表示模型繁忙）"""
+    value = getattr(err, "code", None)
+    return value if isinstance(value, int) else None
+
+
+def _error_text(err):
+    """把异常文本与响应体拼成小写串，仅用于没有状态码时的文本兜底判定"""
+    parts = [str(err)]
     body = getattr(err, "body", None)
     if isinstance(body, dict):
         parts.append(json.dumps(body, ensure_ascii=False))
-    text = " ".join(parts).lower()
-    return any(keyword in text for keyword in _BUSY_ERROR_KEYWORDS)
+    return " ".join(parts).lower()
+
+
+def is_timeout_error(err):
+    """判断异常是否为请求超时（上游无响应）
+
+    命中该判定的异常不占用重试次数，_chat 直接切换到下一个模型。
+    """
+    if "timeout" in type(err).__name__.lower():
+        return True
+    text = _error_text(err)
+    return "timed out" in text or "timeout" in text
+
+
+def _retry_after_seconds(err):
+    """读服务端 Retry-After 的秒数；缺失或为 HTTP 日期格式时返回 None"""
+    headers = getattr(getattr(err, "response", None), "headers", None)
+    if not headers:
+        return None
+    value = headers.get("retry-after")
+    if value is None:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def classify_error(err):
+    """按状态码与错误码给异常分类，取值 timeout / rate_limited / transient / client / other"""
+    if is_timeout_error(err):
+        return "timeout"
+    status = _error_status_code(err)
+    if status == _RATE_LIMIT_STATUS:
+        return "rate_limited"
+    if status in _TRANSIENT_STATUS:
+        return "transient"
+    if status in _CLIENT_ERROR_STATUS:
+        return "client"
+    if _error_code(err) == _MODEL_BUSY_CODE:
+        return "transient"
+    text = _error_text(err)
+    if any(word in text for word in _RATE_LIMIT_TEXT):
+        return "rate_limited"
+    if any(word in text for word in _TRANSIENT_TEXT):
+        return "transient"
+    return "other"
 
 
 def clean_target_name(text):
@@ -65,7 +125,7 @@ class AIService:
         self.api_key = os.getenv("NVIDIA_API_KEY", "")
         self.model_vision = os.getenv("NVIDIA_MODEL_VISION", "nvidia/nemotron-3.5-super-vl-120b-a12b")
         # 视觉备用模型：主模型限流/繁忙（429、5xx）时自动切换
-        self.model_vision_fallback = os.getenv("NVIDIA_MODEL_VISION_FALLBACK", "z-ai/glm-5.3-flash")
+        self.model_vision_fallback = os.getenv("NVIDIA_MODEL_VISION_FALLBACK", "qwen/qwen4-35b-a3b")
         self.model_text = os.getenv("NVIDIA_MODEL_TEXT", "z-ai/glm-5.3-flash")
         self.base_url = (os.getenv("NVIDIA_BASE_URL", "") or DEFAULT_BASE_URL).strip()
 
@@ -79,48 +139,122 @@ class AIService:
         except Exception:
             self.cell_workers = 3
 
+        try:
+            self.request_timeout = max(5, int(os.getenv("AI_CALL_TIMEOUT_SECONDS", "25").strip()))
+        except Exception:
+            self.request_timeout = 25
+
+        try:
+            self.chat_budget = max(10, int(os.getenv("AI_CHAT_BUDGET_SECONDS", "45").strip()))
+        except Exception:
+            self.chat_budget = 45
+
+        try:
+            raw_backoff = os.getenv("AI_RETRY_BACKOFF_SECONDS", "1,2").strip()
+            parsed_backoff = tuple(float(item) for item in raw_backoff.split(",") if item.strip())
+            self.retry_backoff = parsed_backoff or (1.0, 2.0)
+        except Exception:
+            self.retry_backoff = (1.0, 2.0)
+
+        # 同一模型最多尝试次数：退避序列长度与 max_retries 取较大者
+        self.attempts_per_model = max(self.max_retries + 1, len(self.retry_backoff) + 1)
+
         if not self.api_key:
             raise ValueError("未找到NVIDIA_API_KEY环境变量，请在.env文件中配置")
 
-        # max_retries=0：重试由下面的 _chat 统一控制，避免两层重试叠加耗尽任务超时
+        # max_retries=0：SDK 侧不做重试，重试策略统一由 _chat 决定（两层重试会相乘放大总耗时）
+        # timeout 只约束单次请求：识图不需要长时间等待，超时越快越早换模型
         self.client = OpenAI(
             base_url=self.base_url,
             api_key=self.api_key,
-            timeout=120,
+            timeout=self.request_timeout,
             max_retries=0,
         )
 
     # ---------------- 基础调用 ----------------
-    def _chat(self, model, messages, fallback_model=None):
+    def _retry_delay(self, kind, attempt):
+        """同模型重试前的等待秒数：瞬时错误走配置序列，其它错误线性递增，均带抖动"""
+        if kind == "transient":
+            base = self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)]
+        else:
+            base = 1.5 * (attempt + 1)
+        return round(base * random.uniform(0.8, 1.2), 2)
+
+    def _chat(self, model, messages, fallback_model=None, extra_body=None):
         """带重试的对话调用，返回纯文本；失败返回空串。
 
-        主模型遇到限流/模型繁忙（429、5xx 等）时不再空转重试，立即切备用模型；
-        其它错误在主模型重试耗尽后也会兜底切到备用模型。
+        按错误性质分级处置，全部受 chat_budget 秒的总时长约束：
+        - 限流（429）：服务端给了 Retry-After 且余量足够时等待后重试同模型一次，否则切备用；
+        - 瞬时 5xx（500/502/503/529、模型繁忙 1305）：同模型按 retry_backoff 退避重试，耗尽切备用；
+        - 请求超时（上游无响应）：不重试，直接切备用模型；
+        - 请求本身错误（400/401/403/404/422）：直接返回失败，不重试也不切模型；
+        - 其它错误：按 max_retries 重试，耗尽后切备用模型。
         """
         models = [model]
         if fallback_model and fallback_model != model:
             models.append(fallback_model)
 
+        create_kwargs = {"messages": messages}
+        if extra_body:
+            create_kwargs["extra_body"] = extra_body
+
+        deadline = time.monotonic() + self.chat_budget
         last_error = None
+        last_model = model
+
         for index, current_model in enumerate(models):
-            has_fallback = index + 1 < len(models)
-            for i in range(self.max_retries + 1):
+            waited_retry_after = False
+
+            for attempt in range(self.attempts_per_model):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    print(f"[WARNING] 单次调用已达 {self.chat_budget}s 预算，停止重试 ({current_model})")
+                    break
                 try:
-                    response = self.client.chat.completions.create(model=current_model, messages=messages)
+                    response = self.client.chat.completions.create(
+                        model=current_model,
+                        **create_kwargs,
+                    )
                     if index > 0:
                         print(f"[INFO] 备用模型 {current_model} 调用成功")
                     return (response.choices[0].message.content or "").strip()
                 except Exception as e:
                     last_error = e
-                    print(f"[WARNING] AI 调用失败 {i + 1}/{self.max_retries + 1} "
-                          f"({current_model}): {e}")
-                    if has_fallback and is_model_busy_error(e):
-                        print(f"[WARNING] {current_model} 限流/模型繁忙，切换备用模型: {models[index + 1]}")
-                        break
-                    if i < self.max_retries:
-                        time.sleep(1.5 * (i + 1))
+                    last_model = current_model
+                    kind = classify_error(e)
+                    remaining = deadline - time.monotonic()
 
-        print(f"[ERROR] AI API 调用失败 ({model}): {last_error}")
+                    if kind == "client":
+                        print(f"[ERROR] 请求本身被拒绝，重试与换模型都不适用 ({current_model}): {e}")
+                        print(f"[ERROR] AI API 调用失败 ({last_model}): {last_error}")
+                        return ""
+
+                    if kind == "timeout":
+                        print(f"[WARNING] AI 调用超时 ({current_model}): "
+                              f"{self.request_timeout}s 内无响应，切换下一个模型")
+                        break
+
+                    if kind == "rate_limited":
+                        wait_seconds = _retry_after_seconds(e)
+                        if wait_seconds is not None and not waited_retry_after and wait_seconds + 2 < remaining:
+                            waited_retry_after = True
+                            print(f"[WARNING] {current_model} 限流，按 Retry-After 等待 {wait_seconds:.1f}s 后重试")
+                            time.sleep(wait_seconds)
+                            continue
+                        print(f"[WARNING] {current_model} 限流，切换到下一个模型")
+                        break
+
+                    delay = self._retry_delay(kind, attempt)
+                    if attempt + 1 < self.attempts_per_model and delay + 2 < remaining:
+                        print(f"[WARNING] AI 调用失败 {attempt + 1}/{self.attempts_per_model} "
+                              f"({current_model}): {e}；{delay:.1f}s 后重试")
+                        time.sleep(delay)
+                        continue
+                    print(f"[WARNING] AI 调用失败 {attempt + 1}/{self.attempts_per_model} "
+                          f"({current_model}): {e}")
+                    break
+
+        print(f"[ERROR] AI API 调用失败 ({last_model}): {last_error}")
         return ""
 
     def safe_parse_json(self, text):
@@ -151,6 +285,8 @@ class AIService:
             self.model_vision,
             [{"role": "user", "content": content}],
             fallback_model=self.model_vision_fallback,
+            # 识图只要一个名称或坐标，关掉思考链：省 token、降延迟、减少超时
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
 
     # ---------------- 九宫格识别 ----------------
@@ -211,7 +347,7 @@ class AIService:
         return [r or "未知" for r in results]
 
     def identify_captcha_row(self, row_img_bytes, row_index):
-        """分行识别逻辑（保留兼容接口，主流程已改为逐格识别）"""
+        """分行识别逻辑：兼容接口；当前主流程使用逐格识别（见 describe_cells）"""
         prompt = (
             "这是验证码的一行图片，从左到右包含3个格子。请分别识别这3个格子里的物体名称，"
             "只返回一个长度为3的 JSON 字符串数组，例如：[\"猫\", \"狗\", \"汽车\"]。"

@@ -1,6 +1,6 @@
 # SakuraFRP Auto Checkin（NVIDIA NIM 版）
 
-SakuraFRP 每日自动签到，GitHub Actions 定时运行，验证码识别走 NVIDIA NIM 的 OpenAI 兼容接口。
+SakuraFRP 每日自动签到，GitHub Actions 定时运行，验证码识别走 NVIDIA NIM 的 OpenAI 兼容接口；NVIDIA 侧持续不可用时自动切换 AMD Radeon Cloud 兜底。
 
 > 本仓库 fork 自 [XavierJiezou/SakuraFRP-Daily-Checkin](https://github.com/XavierJiezou/SakuraFRP-Daily-Checkin)，
 > 其原始项目为 [RyanStarFox/SakuraFRP_Auto_AI_check](https://github.com/RyanStarFox/SakuraFRP_Auto_AI_check)。
@@ -12,10 +12,10 @@ SakuraFRP 每日自动签到，GitHub Actions 定时运行，验证码识别走 
 | --- | --- | --- |
 | AI 服务商 | 智谱 [open.bigmodel.cn](https://open.bigmodel.cn/) | NVIDIA NIM `https://integrate.api.nvidia.com/v1` |
 | SDK | `zhipuai>=2.0.0` | `openai>=1.0.0` |
-| 视觉模型 | `glm-4.6v-flash`，备用 `glm-4v-flash` | `nvidia/nemotron-3.5-super-vl-120b-a12b`，备用 `z-ai/glm-5.3-flash` |
+| 视觉模型 | `glm-4.6v-flash`，备用 `glm-4v-flash` | `nvidia/nemotron-3.5-super-vl-120b-a12b`，备用 `qwen/qwen4-35b-a3b`，跨厂商兜底 `Qwen3.8-27B`（AMD） |
 | 文本模型 | `glm-4.7-flash` | `z-ai/glm-5.3-flash` |
 | 邮件通知 | 默认 `failure_only` | 默认关闭（`EMAIL_NOTIFY_ENABLED=false`） |
-| 逐格并发 | `AI_CELL_WORKERS=3` | `2`（降低免费层触发限流的概率） |
+| 逐格并发 | `AI_CELL_WORKERS=3` | `4` |
 
 功能本身未改动：Playwright 登录并签到、九宫格与滑块验证码识别、单次执行内多轮重试、失败时返回非零退出码、日志与截图上传为 artifact。
 
@@ -30,6 +30,7 @@ SakuraFRP 每日自动签到，GitHub Actions 定时运行，验证码识别走 
 | `SAKURA_USERNAME` | 樱花内网穿透账号 |
 | `SAKURA_PASSWORD` | 对应密码 |
 | `NVIDIA_API_KEY` | [build.nvidia.com/settings](https://build.nvidia.com/settings) 生成，形如 `nvapi-...` |
+| `AMD_RADEON_API_KEY` | 可选，NVIDIA 跨厂商兜底用。[developer.amd.com.cn](https://developer.amd.com.cn/radeon) → Token Factory 生成，形如 `rc-...`（新账号需先兑换任意额度积分） |
 | `HTTP_PROXY` | 可选，纯 curl 形式的代理地址，如 `http://127.0.0.1:7890` |
 
 邮件相关的 `EMAIL_SMTP_USER` / `EMAIL_SMTP_PASSWORD` / `EMAIL_TO` 无需配置——本仓库已默认关闭邮件通知。
@@ -41,13 +42,16 @@ SakuraFRP 每日自动签到，GitHub Actions 定时运行，验证码识别走 
 | 变量名 | 作用 | 默认 |
 | --- | --- | --- |
 | `NVIDIA_MODEL_VISION` | 九宫格 / 滑块的主视觉模型 | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
-| `NVIDIA_MODEL_VISION_FALLBACK` | 主模型 429 / 5xx 时自动切换 | `z-ai/glm-5.3-flash` |
+| `NVIDIA_MODEL_VISION_FALLBACK` | 主模型 429 / 5xx 时自动切换 | `qwen/qwen4-35b-a3b` |
 | `NVIDIA_MODEL_TEXT` | 只吃文本的语义裁决 | `z-ai/glm-5.3-flash` |
+| `AMD_RADEON_VISION_MODEL` | NVIDIA 主备都不可用时兜底的 AMD 视觉模型 | `Qwen3.8-27B` |
 | `EMAIL_NOTIFY_POLICY` | 若重新开启邮件，控制打扰程度 | `failure_only` |
+
+AI 调用的超时与重试参数（`AI_CALL_TIMEOUT_SECONDS`、`AI_CHAT_BUDGET_SECONDS`、`AI_RETRY_BACKOFF_SECONDS` 等）有代码默认值，一般无需调整，完整清单见 `env.example`。
 
 ### 触发方式
 
-- **定时**：`cron: '7 4 * * *'`，即北京时间每天 12:07。避开整点可显著降低 GitHub 定时任务延迟或丢触发的概率。
+- **定时**：`cron: '37 18 * * *'`（UTC），即北京时间每天 02:37。避开整点可显著降低 GitHub 定时任务延迟或丢触发的概率。
 - **手动**：仓库 `Actions` 页 → 左侧 `SakuraFRP Daily Check-in` → `Run workflow`。
 
 一次运行成功后，日志与截图（`logs/`、`captcha_bg.png`、`checkin.png` 等）会作为 artifact 上传，保留 7 天。
@@ -101,8 +105,8 @@ python main.py --both
 
 ## 常见问题
 
-**AI 调用被限流（429）**
-主模型报 429 或 5xx 时会立刻切到备用模型，不再空转重试。若频繁触发，把 `NVIDIA_MODEL_VISION` 换成别的可用视觉模型，或调低 `AI_CELL_WORKERS`。
+**AI 调用失败**
+调用按错误性质分级处置：429 会尊重服务端 `Retry-After` 后重试；5xx/瞬时错误在同模型退避重试，耗尽后切备用模型；超时直接切备用；请求参数错误不重试。视觉链路在 NVIDIA 主备都不可用时，最终会切到 AMD Radeon Cloud 兜底（需配置 `AMD_RADEON_API_KEY`）。若频繁触发，把 `NVIDIA_MODEL_VISION` 换成别的可用视觉模型，或调低 `AI_CELL_WORKERS`。
 
 **验证码连续失败**
 提高 `CHECKIN_MAX_RETRIES`（外层整轮重试）或 `CAPTCHA_EXTRA_ROUND_ATTEMPTS`（验证码额外轮次）；也可能是网络到目标站点不稳定，检查 `HTTP_PROXY`。

@@ -171,6 +171,22 @@ class AIService:
             max_retries=0,
         )
 
+        # AMD Radeon Cloud Token Factory：可选的跨厂商备用提供商（仅中国站），留空则不启用
+        amd_key = os.getenv("AMD_RADEON_API_KEY", "").strip()
+        if amd_key:
+            amd_base = (os.getenv("AMD_RADEON_BASE_URL", "") or "https://developer.amd.com.cn/radeon/api/v1").strip()
+            self.amd_client = OpenAI(
+                base_url=amd_base,
+                api_key=amd_key,
+                timeout=self.request_timeout,
+                max_retries=0,
+            )
+            # 视觉模型默认 Qwen3.8-27B（官方目录确认的视觉模型），可用环境变量覆盖
+            self.amd_vision_model = os.getenv("AMD_RADEON_VISION_MODEL", "").strip() or "Qwen3.8-27B"
+        else:
+            self.amd_client = None
+            self.amd_vision_model = ""
+
     # ---------------- 基础调用 ----------------
     def _retry_delay(self, kind, attempt):
         """同模型重试前的等待秒数：瞬时错误走配置序列，其它错误线性递增，均带抖动"""
@@ -190,9 +206,12 @@ class AIService:
         - 请求本身错误（400/401/403/404/422）：直接返回失败，不重试也不切模型；
         - 其它错误：按 max_retries 重试，耗尽后切备用模型。
         """
-        models = [model]
+        models = [(self.client, model)]
         if fallback_model and fallback_model != model:
-            models.append(fallback_model)
+            models.append((self.client, fallback_model))
+            # 视觉链路追加跨厂商兜底（仅当配置了 AMD_RADEON_API_KEY 时生效）
+            if self.amd_client and self.amd_vision_model:
+                models.append((self.amd_client, self.amd_vision_model))
 
         create_kwargs = {"messages": messages}
         if extra_body:
@@ -202,7 +221,7 @@ class AIService:
         last_error = None
         last_model = model
 
-        for index, current_model in enumerate(models):
+        for index, (current_client, current_model) in enumerate(models):
             waited_retry_after = False
 
             for attempt in range(self.attempts_per_model):
@@ -211,7 +230,7 @@ class AIService:
                     print(f"[WARNING] 单次调用已达 {self.chat_budget}s 预算，停止重试 ({current_model})")
                     break
                 try:
-                    response = self.client.chat.completions.create(
+                    response = current_client.chat.completions.create(
                         model=current_model,
                         **create_kwargs,
                     )
